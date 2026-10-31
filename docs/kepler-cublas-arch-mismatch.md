@@ -2,7 +2,7 @@
 
 **Betrifft:** Kepler-Karten (Compute Capability 3.x, z. B. Tesla K80 = sm_37, K40 = sm_35) mit ggml-basierten Programmen (whisper.cpp, llama.cpp und alles, was ggml einbettet). Fehler C (Abschnitt 2.4) betrifft vermutlich alle Karten unter CC 6.1, siehe dort.
 
-**Status (2026-10-20):** Ein Patch, Fassung 2, Stand des Pull Requests [ggml-org/llama.cpp#30338](https://github.com/ggml-org/llama.cpp/pull/30338) nach der ersten Review-Runde. Damit bestehen auf einer Tesla K80 **alle 2444 `MUL_MAT`-Tests** und **alle 18 477 Tests** von `test-backend-ops`, genau wie auf einer RTX 3090. Die Prefill-Geschwindigkeit von K-Quant-Modellen auf der K80 ist dieselbe wie mit Fassung 1. Der Pull Request wartet auf die Antwort des Reviewers.
+**Status (2026-10-31):** Der Branch ist auf llama.cpp-Master `1a24df163` rebased (= `23b0202` + 294 Commits, 23.10.) und umfasst 5 Commits inkl. des Review-Feedbacks (`d84b4dc48`). Damit bestehen auf einer Tesla K80 **alle 2445 `MUL_MAT`-Tests** und **alle 18 897 Tests** von `test-backend-ops`, genau wie auf einer RTX 3090. Keine MMQ-Regression. Die Review-Antwort ist gepostet.
 
 | Patch | Behebt | Datei |
 |---|---|---|
@@ -10,7 +10,7 @@
 | v1, 0001 (überholt) | Fehler A und B | [`patches/ggml/v1/0001-cuda-kepler-avoid-cublas-ex.patch`](../patches/ggml/v1/0001-cuda-kepler-avoid-cublas-ex.patch) |
 | v1, 0002 (überholt) | Fehler C, durch Abgabe an die CPU | [`patches/ggml/v1/0002-cuda-no-mmq-skip-noncont-quant-without-nc-converter.patch`](../patches/ggml/v1/0002-cuda-no-mmq-skip-noncont-quant-without-nc-converter.patch) |
 
-v2 ist ein einzelner Patch auf llama.cpp `23b0202` und entspricht dem Stand des Pull Requests mit Commit `6b3b848`. Die v1-Patches bleiben zur Nachvollziehbarkeit im Ordner `v1/`. Was sich geändert hat und warum, steht in Abschnitt 4.
+v2 ist ein einzelner Patch auf llama.cpp `1a24df163` (= `23b0202` + 294 Commits) und entspricht dem Stand des Pull Requests mit den 5 Commits bis `d84b4dc48`. Die v1-Patches bleiben zur Nachvollziehbarkeit im Ordner `v1/`. Was sich geändert hat und warum, steht in Abschnitt 4.
 
 ---
 
@@ -136,12 +136,13 @@ Vier Änderungen in drei Dateien (`ggml-cuda.cu`, `mmq.cu`, `mmq.cuh`), insgesam
 
 | Commit | Inhalt |
 |---|---|
-| `9081d40` | Fassung 1, Patch 0001 (`…Sgemm*` für F32 nur bei `cc < 500`) |
-| `dee4e6f` | Fassung 1, Patch 0002 (Sperre in `supports_op`) |
-| `e0641ca` | Review umgesetzt: `Sgemm` für FP32 immer, Sperre entfernt, MMQ ohne Umrechner (mit Regression) |
-| `6b3b848` | MMQ nur für nicht zusammenhängende Matrizen ohne Umrechner (Regression behoben) |
+| `deef4e6cd` | `Sgemm` für F32 immer (typisierte `cublasSgemm*`-Funktionen) |
+| `4ba6f8c2e` | non-contiguous Quant-Typen ohne nc-Konverter auf pre-DP4A an die CPU |
+| `74ba9e1af` | K-Quant-Typen laufen vollständig im MMQ |
+| `fc8563239` | MMQ nur für nicht zusammenhängende `src0` |
+| `d84b4dc48` | Review-Feedback: Braces um die cuBLAS-Fallback-Blöcke + Kommentar zur Konverter-Verfügbarkeit |
 
-`cuda-kepler-mul-mat-v2.patch` ist die Summe dieser vier Commits gegenüber `23b0202`.
+`cuda-kepler-mul-mat-v2.patch` ist die Summe dieser fünf Commits gegenüber `1a24df163` (= `23b0202` + 294 Commits).
 
 **Was das auf anderen Karten ändert:** Punkte 1, 3 und 4 greifen nur unter CC 5.0 bzw. unter CC 6.1, neuere Karten nehmen denselben Pfad wie vorher. Punkt 2 betrifft alle Karten, aber nur den Fall „batched, Rechentyp F32“. Auf einer RTX 3090 bestehen weiterhin alle Tests (Abschnitt 6.3). Ein Geschwindigkeitsvergleich für genau diesen Fall auf der 3090 wurde nicht gemacht. Übliche Modelle rechnen dort meist mit F16 und nehmen den F32-Pfad selten.
 
@@ -186,7 +187,7 @@ ggml rechnete dann genau diese Operation auf der CPU. In `test-backend-ops` zäh
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
-git checkout 23b0202                      # getesteter Stand
+git checkout 1a24df163                    # getesteter Stand (= 23b0202 + 294 Commits)
 git apply /pfad/zu/legacy-cuda/patches/ggml/cuda-kepler-mul-mat-v2.patch
 
 CC=gcc-10 CXX=g++-10 cmake -B build \
