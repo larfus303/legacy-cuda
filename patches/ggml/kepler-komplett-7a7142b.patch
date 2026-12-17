@@ -1,0 +1,112 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41f..5bb74d9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1913,6 +1913,11 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
+     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
+ };
+ 
++// Kepler (CC 3.x): the cublas*Ex functions return CUBLAS_STATUS_ARCH_MISMATCH, only the typed F32 API works.
++static bool ggml_cuda_is_kepler(const int cc) {
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc < 500;
++}
++
+ template<ggml_type compute_type>
+ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     using traits = batched_mul_mat_traits<compute_type>;
+@@ -1967,8 +1972,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+             s03 *= src0_bs;
+         } else {
+             const auto convert_func = traits::convert_nc(src0->type);
+-            GGML_ASSERT(convert_func != nullptr);
+-            convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
++            if (convert_func != nullptr) {
++                convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
++            } else {
++                // no non-contiguous converter (K-quants): rows are always contiguous, convert the largest contiguous slices
++                const auto convert_row = traits::convert(src0->type);
++                GGML_ASSERT(convert_row != nullptr);
++                const bool    rows_cont = nb01 == ggml_row_size(src0->type, ne00);
++                const int64_t n_slices  = rows_cont ? 1 : ne01;
++                const int64_t ne_slice  = rows_cont ? ne00*ne01 : ne00;
++                for (int64_t i03 = 0; i03 < ne03; ++i03) {
++                    for (int64_t i02 = 0; i02 < ne02; ++i02) {
++                        for (int64_t i01 = 0; i01 < n_slices; ++i01) {
++                            convert_row((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03,
++                                src0_alloc.get() + ((i03*ne02 + i02)*ne01 + i01)*ne00, ne_slice, main_stream);
++                        }
++                    }
++                }
++            }
+             s01 = ne00;
+             s02 = ne01*s01;
+             s03 = ne02*s02;
+@@ -2069,6 +2090,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+         const int64_t sma = ne02 == 1 ? s03 : s02;
+         const int64_t smb = ne12 == 1 ? s13 : s12;
+ 
++        if (compute_type == GGML_TYPE_F32 && ggml_cuda_is_kepler(cc)) {
++            CUBLAS_CHECK(
++            cublasSgemmStridedBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                    ne01, ne11, ne10,
++                    (const float *) alpha, (const float *) src0_ptr, s01, sma,
++                                           (const float *) src1_ptr, s11, smb,
++                    (const float *) beta,  (float       *)  dst_ptr, ldc, ne1*ldc,
++                    ne12*ne13));
++            return;
++        }
++
+         // there is no broadcast and src0, src1 are contiguous across dims 2, 3
+         // use cublasGemmStridedBatchedEx
+         CUBLAS_CHECK(
+@@ -2109,6 +2141,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+ 
+         CUDA_CHECK(cudaGetLastError());
+ 
++        if (compute_type == GGML_TYPE_F32 && ggml_cuda_is_kepler(cc)) {
++            CUBLAS_CHECK(
++            cublasSgemmBatched(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
++                    ne01, ne11, ne10,
++                    (const float *) alpha, (const float * const *) (ptrs_src.get() + 0*ne23), s01,
++                                           (const float * const *) (ptrs_src.get() + 1*ne23), s11,
++                    (const float *) beta,  (float       * const *) (ptrs_dst.get() + 0*ne23), ldc,
++                    ne23));
++            return;
++        }
++
+         CUBLAS_CHECK(
+         cublasGemmBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                 ne01, ne11, ne10,
+@@ -2170,6 +2213,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         }
+     }
+ 
++    if (ggml_cuda_is_kepler(cc)) {
++        compute_type = GGML_TYPE_F32;
++    }
++
+     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
+     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
+ 
+@@ -3514,7 +3561,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        if ((ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA && ggml_cuda_info().devices[cuda_ctx->device].cc >= 500 /* kepler graphs work with CUDA 11.4 */)) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+             }
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 632ce4b..ead4f42 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -675,7 +675,7 @@ static __global__ void mul_mat_q_few(
+             if (ncopies % warp_size == 0 || c < ncopies) {
+                 const int row = min(row0 + i, nrows_x - 1);
+                 const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
+-                if constexpr (unaligned) {
++                if (unaligned) {
+                     const int off = (uintptr_t) src % 16;
+                     if (16*ic < off + nunits_stage*unit_size) {
+                         cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
