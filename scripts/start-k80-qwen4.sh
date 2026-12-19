@@ -31,4 +31,4 @@ ZUSATZ=(); [ "$MTP" = 0 ] || ZUSATZ=(--spec-type draft-mtp --spec-draft-n-max 1)
 echo "Karte $KARTE, $THREADS Threads, Kontext $KONTEXT, MTP $MTP, Graphs $GRAPHS: http://127.0.0.1:$PORT"
 # -ncmoe 40: alle MoE-Experten rechnet die CPU. per_layer_token_embd: grosse Tabelle bleibt im RAM.
 exec "$SERVER" -m "$MODELL" -ngl 99 -ncmoe 40 -ot per_layer_token_embd=CPU -fa on -np 1 \
-  -c "$KONTEXT" -b 256 -ub 256 -t "$THREADS" --host 127.0.0.1 --port "$PORT" ${ZUSATZ[@]+"${ZUSATZ[@]}"}
+  -c "$KONTEXT" -b 2048 -ub 2048 -t 16 --host 127.0.0.1 --port "$PORT" ${ZUSATZ[@]+"${ZUSATZ[@]}"}

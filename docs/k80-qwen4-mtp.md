@@ -282,6 +282,17 @@ python3 legacy-cuda/scripts/messe-mtp.py llama.cpp/build-k80/bin/llama-server \
 
 Während der Messung sollte sonst nichts Grosses auf CPU und Karte laufen. Rechne mit 15 bis 30 Minuten.
 
+## 12b. Zeilen-Patch + 2-4 Token (Messabend 19.12., neu)
+
+Die vollstaendige Messdoku: `messberichte/k80-messabend-2026-12-19.md`. Kern:
+
+- **Zeilen-Patch** (`MMVQ_PARAMETERS_KEPLER`, Gesamtpatch `kepler-mmvq-7a7142b.patch`): 4 Zeilen pro Block statt 1. 7B Q4_0 **+38 %**, Qwen4 ohne MTP **+18 %**, mit MTP **21,3 tok/s** (2-4 Token ebenfalls 4 Zeilen).
+- Der Gesamtpatch ersetzt die zwei Einzelpatches; gegen sauberes 7a7142b geprueft.
+- Standardaufruf jetzt `-b 2048 -ub 2048 -t 16`.
+- Entscheider (Qwen3-1.7B Q4_0) auf K80-A als Vorfilter, bedarfsgesteuert laden (5 min Nachlauf).
+
+**WARNUNG: Der K80-Build (sm_37) darf NIE auf der RTX 3090 (sm_86) gestartet werden.**
+
 ## 13. Quellen und Dank
 
 - Erster Kepler-Patch und Vorgeschichte: [llama.cpp PR #30338](https://github.com/ggml-org/llama.cpp/pull/30338) und [kepler-cublas-arch-mismatch.md](kepler-cublas-arch-mismatch.md)
@@ -296,8 +307,8 @@ Der Patch ändert Code von llama.cpp und steht wie dieser unter der MIT-Lizenz.
 
 | Datei | Version | Stand |
 |---|---|---|
-| `docs/k80-qwen4-mtp.md` | 1.0 | 2026-12-17 |
-| `scripts/build-k80-llamacpp.sh` | 1.0 | 2026-12-17 |
-| `scripts/start-k80-qwen4.sh` | 1.0 | 2026-12-17 |
+| `docs/k80-qwen4-mtp.md` | 1.1 | 2026-12-19 |
+| `scripts/build-k80-llamacpp.sh` | 1.1 | 2026-12-19 |
+| `scripts/start-k80-qwen4.sh` | 1.1 | 2026-12-19 |
 | `scripts/messe-mtp.py` | 1.0 | 2026-12-17 |
 | `patches/ggml/kepler-komplett-7a7142b.patch` | 1.0 | 2026-12-17 |

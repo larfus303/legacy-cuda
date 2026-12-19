@@ -34,7 +34,7 @@ else echo "Patch passt nicht, nichts geaendert"; exit 1; fi
 echo "Baue fuer sm_$ARCH mit $JOBS Prozessen, Protokoll: $LOG"
 if nice -n 15 cmake -B build-k80 -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON \
      -DCMAKE_CUDA_ARCHITECTURES="$ARCH" -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOST" > "$LOG" 2>&1 &&
-   nice -n 15 cmake --build build-k80 -j "$JOBS" --target llama-server llama-bench test-backend-ops >> "$LOG" 2>&1
+   nice -n 15 cmake --build build-k80 -j "$JOBS" --target llama-server llama-bench test-backend-ops llama-quantize >> "$LOG" 2>&1
 then echo "BUILD OK: $REPO/build-k80/bin"
 else
   echo "FEHLGESCHLAGEN, die ersten Fehler:"

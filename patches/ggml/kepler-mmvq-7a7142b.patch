@@ -1,0 +1,57 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5a4a610..d0e4ee5 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -99,7 +99,8 @@ enum mmvq_parameter_table_id {
+     MMVQ_PARAMETERS_RDNA3_0,
+     MMVQ_PARAMETERS_RDNA4,
+     MMVQ_PARAMETERS_GB10,
+-    MMVQ_PARAMETERS_ORIN
++    MMVQ_PARAMETERS_ORIN,
++    MMVQ_PARAMETERS_KEPLER  // cc 3.x: like ORIN, one row per warp (measured on Tesla K80)
+ };
+ 
+ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+@@ -119,6 +120,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+     return MMVQ_PARAMETERS_GB10;
+ #elif __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
+     return MMVQ_PARAMETERS_ORIN;
++#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 500
++    return MMVQ_PARAMETERS_KEPLER;
+ #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+     return MMVQ_PARAMETERS_PASCAL_DP4A;
+ #else
+@@ -151,6 +154,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
+         return MMVQ_PARAMETERS_ORIN;
+     }
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < 500) {
++        return MMVQ_PARAMETERS_KEPLER;
++    }
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+         return MMVQ_PARAMETERS_PASCAL_DP4A;
+     }
+@@ -630,7 +636,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+         }
+         return generic;
+     }
+-    if (table_id == MMVQ_PARAMETERS_ORIN) {
++    if (table_id == MMVQ_PARAMETERS_ORIN || table_id == MMVQ_PARAMETERS_KEPLER) {
+         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
+     }
+     return 1;
+@@ -673,7 +679,13 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+                 return 1;
+         }
+     }
+-    if (table_id == MMVQ_PARAMETERS_ORIN) {
++#ifndef GGML_CUDA_KEPLER_RPB_MULTI
++#define GGML_CUDA_KEPLER_RPB_MULTI 4  // rows per block on Kepler for 2-4 tokens (MTP verification); 4 measured best on Tesla K80, override with -D
++#endif
++    if (table_id == MMVQ_PARAMETERS_KEPLER && ncols_dst >= 2 && ncols_dst <= 4) {
++        return GGML_CUDA_KEPLER_RPB_MULTI;
++    }
++    if (table_id == MMVQ_PARAMETERS_ORIN || table_id == MMVQ_PARAMETERS_KEPLER) {
+         switch (ncols_dst) {
+             case 1:
+                 if (small_k) {
