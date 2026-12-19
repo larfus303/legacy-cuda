@@ -1,6 +1,6 @@
 # Aktuelles llama.cpp mit Qwen4 und MTP auf der Tesla K80
 
-Version 1.0, Stand 2026-12-17. Gemessen mit llama.cpp Commit `7a7142b20f01` (1.1.1-dev, 4. Dezember 2026).
+Version 1.1, Stand 2026-12-19 (Nachtrag in Abschnitt 12b). Gemessen mit llama.cpp Commit `7a7142b20f01` (1.1.1-dev, 4. Dezember 2026).
 
 **Kurz gesagt:** Eine Tesla K80 von 2014 kann mit einem aktuellen llama.cpp ein modernes MoE-Modell mit 35 Milliarden Parametern ausführen. Eine Hälfte der Karte und ein Xeon schaffen zusammen rund **20 Token pro Sekunde**. Nötig sind CUDA 11.4 und ein kleiner Patch.
 
@@ -82,8 +82,11 @@ git -C llama.cpp checkout 7a7142b
 
 ```bash
 legacy-cuda/scripts/build-k80-llamacpp.sh llama.cpp \
-  legacy-cuda/patches/ggml/kepler-komplett-7a7142b.patch
+  legacy-cuda/patches/ggml/kepler-komplett-7a7142b.patch \
+  legacy-cuda/patches/ggml/kepler-mmvq-7a7142b.patch
 ```
+
+Der zweite Patch ist die Kepler-Abstimmung aus Abschnitt 12b (seit 19.12.2026, rund +10 bis +38 % beim Text). Ohne ihn läuft alles wie vorher, nur langsamer.
 
 Liegt CUDA woanders, hilft `CUDA_PFAD=/pfad/zu/cuda-11.4` vor dem Befehl. Am Ende muss `BUILD OK` stehen.
 
@@ -282,16 +285,31 @@ python3 legacy-cuda/scripts/messe-mtp.py llama.cpp/build-k80/bin/llama-server \
 
 Während der Messung sollte sonst nichts Grosses auf CPU und Karte laufen. Rechne mit 15 bis 30 Minuten.
 
-## 12b. Zeilen-Patch + 2-4 Token (Messabend 19.12., neu)
+## 12b. Nachtrag 19.12.2026: Kepler-Abstimmung des Matrix-Vektor-Kernels
 
-Die vollstaendige Messdoku: `messberichte/k80-messabend-2026-12-19.md`. Kern:
+Eine Profilmessung mit `nvprof` zeigte: Beim Schreiben von Text verbringt die K80 rund 60 % der Zeit im Kernel `mul_mat_vec_q`, und der ist auf Kepler **rechengebunden**, nicht speichergebunden (61 GB/s von möglichen 130–160 GB/s, häufigster Wartegrund „Recheneinheiten voll“). llama.cpp lässt auf Kepler jeden Block nur eine Matrixzeile rechnen. Mit vier Zeilen pro Block liest ein Block die Eingangswerte einmal und nutzt sie viermal, das spart genau die knappen Befehle.
 
-- **Zeilen-Patch** (`MMVQ_PARAMETERS_KEPLER`, Gesamtpatch `kepler-mmvq-7a7142b.patch`): 4 Zeilen pro Block statt 1. 7B Q4_0 **+38 %**, Qwen4 ohne MTP **+18 %**, mit MTP **21,3 tok/s** (2-4 Token ebenfalls 4 Zeilen).
-- Der Gesamtpatch ersetzt die zwei Einzelpatches; gegen sauberes 7a7142b geprueft.
-- Standardaufruf jetzt `-b 2048 -ub 2048 -t 16`.
-- Entscheider (Qwen3-1.7B Q4_0) auf K80-A als Vorfilter, bedarfsgesteuert laden (5 min Nachlauf).
+Der Patch `patches/ggml/kepler-mmvq-7a7142b.patch` fügt dafür einen eigenen Eintrag `MMVQ_PARAMETERS_KEPLER` in `ggml/src/ggml-cuda/mmvq.cu` ein (nach dem Muster des vorhandenen Eintrags für den Jetson Orin): 4 Zeilen pro Block bei 1 Token und bei 2–4 Token (MTP-Prüfung). Er wird zusammen mit dem Kepler-Patch eingesetzt, siehe Schritt 3.
 
-**WARNUNG: Der K80-Build (sm_37) darf NIE auf der RTX 3090 (sm_86) gestartet werden.**
+| Messung auf einer K80-Hälfte (175 W) | ohne Patch | mit Patch |
+|---|---|---|
+| Qwen2.5-7B Q4_0, Text | 16,1 tok/s | **22,2 tok/s** (+38 %) |
+| Qwen2.5-7B Q4_K_M, Text | 12,2 tok/s | **16,3 tok/s** (+34 %) |
+| Qwen4-35B-A3B, ohne MTP | 16,1 tok/s | **19,0 tok/s** (+18 %) |
+| Qwen4-35B-A3B, mit MTP | 19,5 tok/s | **rund 21 tok/s** (+9 %) |
+
+Rechenprüfung mit dem Patch: `test-backend-ops` MUL_MAT 2845/2845 und MUL_MAT_ID 1099/1099. Das Einlesen ändert sich nicht. Bei Qwen4 ist der Gewinn kleiner, weil die Experten auf der CPU rechnen.
+
+Weitere Ergebnisse desselben Abends:
+- **`-b 2048 -ub 2048`** liest lange Eingaben doppelt so schnell ein (125 statt 60 tok/s), das Text-Tempo bleibt gleich. Das Startskript nutzt das jetzt.
+- **16 Threads** sind auf dem Xeon E5-2699 v4 am günstigsten (Standard im Startskript, mit `THREADS=` änderbar).
+- **Leistungsgrenze:** 175 W statt 149 W bringt kleinen Modellen +12 %, Qwen4 nichts. 110 W halbiert das Tempo.
+- **Kein Gewinn** brachten: fester Arbeitstakt 875 MHz (Autoboost erreicht ihn ohnehin), der 2024 entfernte Rechenweg DMMV (auf Kepler bis 4× langsamer), ein eigener Gleitkomma-Kernel (nicht besser als vier Zeilen pro Block).
+- **PCIe prüfen:** Auf dem Messrechner lief der Steckplatz der K80 wegen einer BIOS-Einstellung nur mit PCIe 2.0. Prüfen mit `cat /sys/bus/pci/devices/<Adresse>/max_link_speed` entlang der Kette bis zur CPU.
+
+**Wichtig: Den K80-Build (sm_37) nie auf einer neueren Karte starten.** Er liefe dort über die Nachübersetzung des Treibers ohne Warnung, aber mit den Kepler-Rechenwegen und entsprechend langsam. Für jede Kartengeneration einen eigenen Build verwenden oder alle Generationen in `CMAKE_CUDA_ARCHITECTURES` aufführen.
+
+Alle Zahlen, Messaufbauten und Zwischenschritte: [messberichte/k80-messabend-2026-12-19.md](messberichte/k80-messabend-2026-12-19.md).
 
 ## 13. Quellen und Dank
 
@@ -312,3 +330,5 @@ Der Patch ändert Code von llama.cpp und steht wie dieser unter der MIT-Lizenz.
 | `scripts/start-k80-qwen4.sh` | 1.1 | 2026-12-19 |
 | `scripts/messe-mtp.py` | 1.0 | 2026-12-17 |
 | `patches/ggml/kepler-komplett-7a7142b.patch` | 1.0 | 2026-12-17 |
+| `patches/ggml/kepler-mmvq-7a7142b.patch` | 1.0 | 2026-12-19 |
+| `docs/messberichte/k80-messabend-2026-12-19.md` | 1.2 | 2026-12-19 |

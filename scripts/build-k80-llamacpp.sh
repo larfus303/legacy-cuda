@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# build-k80-llamacpp.sh, Version 1.0 (Stand 2026-12-17)
+# build-k80-llamacpp.sh, Version 1.1 (Stand 2026-12-19)
 # Baut llama.cpp (Commit 7a7142b) fuer Tesla K80 / Kepler sm_37 mit CUDA 11.4.
 #
-# Aufruf:  ./build-k80-llamacpp.sh LLAMA_ORDNER PATCH_DATEI
+# Aufruf:  ./build-k80-llamacpp.sh LLAMA_ORDNER PATCH_DATEI [WEITERE_PATCHES ...]
+#          (1.1: mehrere Patches, Reihenfolge wie angegeben; zusaetzlich wird llama-quantize gebaut)
 # Anpassbar ueber Umgebungsvariablen:
 #   CUDA_PFAD   Ordner des CUDA-11.4-Toolkits   (Standard: /usr/local/cuda-11.4)
 #   HOST_CXX    C++-Compiler fuer nvcc          (Standard: g++-10)
@@ -10,8 +11,9 @@
 #   JOBS        parallele Uebersetzungen        (Standard: Kerne minus 2)
 # Das Skript loescht nichts und installiert nichts. Es schreibt nur in LLAMA_ORDNER/build-k80.
 set -euo pipefail
-[ $# -eq 2 ] || { sed -n '2,13p' "$0"; exit 1; }
-REPO=$(cd "$1" && pwd); PATCH=$(realpath "$2")
+[ $# -ge 2 ] || { sed -n '2,14p' "$0"; exit 1; }
+REPO=$(cd "$1" && pwd); shift
+PATCHES=(); for P in "$@"; do PATCHES+=("$(realpath "$P")"); done
 CUDA_PFAD=${CUDA_PFAD:-/usr/local/cuda-11.4}; HOST_CXX=${HOST_CXX:-g++-10}; ARCH=${ARCH:-37}
 KERNE=$(nproc); JOBS=${JOBS:-$(( KERNE > 4 ? KERNE - 2 : KERNE ))}
 LOG="$REPO/build-k80.log"
@@ -25,10 +27,12 @@ cd "$REPO"
 STAND=$(git rev-parse --short=7 HEAD)
 [ "$STAND" = 7a7142b ] || echo "Hinweis: Commit $STAND statt 7a7142b, der Patch passt vielleicht nicht"
 
-# 2. Patch einsetzen, aber nur ganz oder gar nicht
-if git apply --reverse --check "$PATCH" 2>/dev/null; then echo "Patch ist schon drin"
-elif git apply --check "$PATCH"; then git apply "$PATCH"; echo "Patch eingesetzt"
-else echo "Patch passt nicht, nichts geaendert"; exit 1; fi
+# 2. Patches einsetzen, jeder ganz oder gar nicht
+for PATCH in "${PATCHES[@]}"; do
+  if git apply --reverse --check "$PATCH" 2>/dev/null; then echo "Schon drin: $(basename "$PATCH")"
+  elif git apply --check "$PATCH"; then git apply "$PATCH"; echo "Eingesetzt: $(basename "$PATCH")"
+  else echo "Passt nicht: $(basename "$PATCH"), ab hier nichts mehr geaendert"; exit 1; fi
+done
 
 # 3. Bauen mit niedriger Prioritaet, damit der Rechner (z. B. SSH) bedienbar bleibt
 echo "Baue fuer sm_$ARCH mit $JOBS Prozessen, Protokoll: $LOG"

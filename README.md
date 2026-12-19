@@ -32,7 +32,7 @@ Das Ziel: Weniger Karten landen als Elektroschrott, weil sie sich einrichten las
 |---|---|---|---|
 | `CUBLAS_STATUS_ARCH_MISMATCH` in whisper.cpp / llama.cpp | Kepler (K80, K40) | [docs/kepler-cublas-arch-mismatch.md](docs/kepler-cublas-arch-mismatch.md) | [v2](patches/ggml/cuda-kepler-mul-mat-v2.patch) |
 | `GGML_ASSERT(convert_func != nullptr)` bei quantisierten Modellen | Karten unter CC 6.1 (K80 getestet; M40, P100 vermutlich) | [docs/kepler-cublas-arch-mismatch.md](docs/kepler-cublas-arch-mismatch.md) | [v2](patches/ggml/cuda-kepler-mul-mat-v2.patch) |
-| **Aktuelles llama.cpp mit Qwen4 und MTP auf der K80** (rund 20 tok/s auf einer Kartenhälfte) | Kepler (K80 getestet) | [docs/k80-qwen4-mtp.md](docs/k80-qwen4-mtp.md) | [kepler-komplett-7a7142b](patches/ggml/kepler-komplett-7a7142b.patch) |
+| **Aktuelles llama.cpp mit Qwen4 und MTP auf der K80** (rund 21 tok/s auf einer Kartenhälfte) | Kepler (K80 getestet) | [docs/k80-qwen4-mtp.md](docs/k80-qwen4-mtp.md) | [kepler-komplett-7a7142b](patches/ggml/kepler-komplett-7a7142b.patch), [kepler-mmvq-7a7142b](patches/ggml/kepler-mmvq-7a7142b.patch) |
 | K80 und neuere Karte in einem Programm (`no kernel image` / `no device code compatible with CUDA arch 370`) | Mischbetrieb, z. B. K80 + RTX 3090 | [docs/kepler-cublas-arch-mismatch.md](docs/kepler-cublas-arch-mismatch.md), Abschnitt 6.6, und [Messbericht](docs/messberichte/messbericht-k80-mischbetrieb-2026-10-20.md) | Build-Einstellung `-DCMAKE_CUDA_ARCHITECTURES="37;86"` |
 
 Der Patch v2 entspricht dem Stand des Pull Requests nach der ersten Review-Runde. Die älteren Patches 0001/0002 (Fassung 1) liegen in [`patches/ggml/v1/`](patches/ggml/v1/).
