@@ -1,0 +1,372 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41f..512af1a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1039,6 +1039,7 @@ struct ggml_backend_cuda_buffer_context {
+ 
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
++    ggml_cuda_kepler_repack_forget(ctx->device, ctx->dev_ptr, buffer->size); // Kepler-Schattenkopien dieses Puffers verwerfen
+     delete ctx;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index d0e4ee5..2a3cd52 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -3,7 +3,12 @@
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+ 
++#include <climits>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
+ #include <type_traits>
+ 
+ // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
+@@ -1558,6 +1563,319 @@ static void mul_mat_vec_q_switch_type(
+     }
+ }
+ 
++
++// =====================================================================================================================
++// Kepler: umsortierte Q4_0-Gewichte fuer Matrix x Vektor (Hausmeister-Patch v2, Stand 2026-12-22)
++//
++// Ein Q4_0-Block ist 18 Byte (2 Byte Faktor + 16 Byte Werte) und liegt deshalb nur 2-Byte-ausgerichtet. Kepler (sm_3x)
++// muss die Werte mit vielen 16-Bit-Ladebefehlen holen. Hier wird von jeder Gewichtsmatrix beim ersten Gebrauch eine
++// SCHATTENKOPIE im Grafikspeicher angelegt: alle 16-Byte-Werteteile zusammenhaengend und 16-Byte-ausgerichtet, die
++// Faktoren in einer eigenen Reihe. Dann holt ein Thread die 16 Wertebytes eines Blocks mit EINEM Ladebefehl.
++// Die Originaldaten bleiben unveraendert, alle anderen Rechenwege (Einlesen, MMQ, ...) nutzen weiter das Original.
++// Kosten: zusaetzlicher Grafikspeicher in Hoehe der Q4_0-Gewichte, die mit 1 Token gerechnet werden.
++// Gemessen im Testprogramm k80-mmv-test v1.5 auf Tesla K80: grosse FFN-Matrizen +15..18 %, kleine Matrizen +1..6 %.
++// Gemessen mit v1 in llama.cpp (tg128, Tesla K80): Qwen2.5-7B Q4_0 22,3 -> 25,0 tok/s (4x8), Qwen3-1.7B Q4_0 68,6 -> 70,4 (2x4).
++// v2: Eingang wird direkt aus den q8_1-Bloecken gelesen (kein Zusatz-Kernel je Matrix mehr), Aufteilung automatisch.
++//
++// Gilt nur fuer: Kepler (Tabellen-Eintrag MMVQ_PARAMETERS_KEPLER), Q4_0, 1 Token, einfache 2D-Matrix ohne ids,
++// Gewichtspuffer (GGML_BACKEND_BUFFER_USAGE_WEIGHTS). Fusion mit Gate/GLU und Bias wird unterstuetzt.
++// Steuerung ueber Umgebungsvariablen (beim Start gelesen):
++//   GGML_CUDA_KEPLER_REPACK      = 0  aus | 1 (Standard) an fuer Gewichte | 2 Testbetrieb: auch fuer andere Puffer,
++//                                   dann ohne Zwischenspeicher bei jedem Aufruf neu umsortiert (fuer test-backend-ops)
++//   GGML_CUDA_KEPLER_REPACK_CFG  = auto (Standard) | 2x4 | 4x4 | 4x8   Warps x Zeilen je CUDA-Block
++//                                   auto: 4x8 fuer grosse Matrizen (ab 32 Mio. Gewichten, z. B. FFN eines 7B-Modells),
++//                                   sonst 2x4 (Attention, kleine Modelle) - so in v1 am schnellsten gemessen
++// Wenn gerade ein CUDA-Graph aufgezeichnet wird und eine Matrix noch keine Schattenkopie hat, wird der normale Weg
++// genommen (Schattenkopien entstehen im Aufwaermlauf ohne Aufzeichnung).
++// =====================================================================================================================
++
++struct kepler_rp_entry { void * qs = nullptr; void * d = nullptr; int64_t nrows = 0, nb = 0; };
++// Absichtlich nie zerstoert (new ohne delete), damit ein Puffer, der erst beim Programmende freigegeben wird,
++// nicht auf eine schon abgebaute Tabelle trifft.
++static std::mutex & kepler_rp_mutex = *new std::mutex;
++static std::map<std::pair<int, const void *>, kepler_rp_entry> & kepler_rp_map =
++    *new std::map<std::pair<int, const void *>, kepler_rp_entry>;  // (Geraet, Datenzeiger) -> Schattenkopie
++
++static int kepler_rp_mode() {                                       // 0 aus, 1 Gewichte, 2 Testbetrieb
++    static const int mode = [] { const char * e = getenv("GGML_CUDA_KEPLER_REPACK"); return e ? atoi(e) : 1; }();
++    return mode;
++}
++static int kepler_rp_cfg(const int64_t nweights) {                 // 0 = 2x4, 1 = 4x4, 2 = 4x8
++    static const int cfg = [] {                                     // -1 = automatisch
++        const char * e = getenv("GGML_CUDA_KEPLER_REPACK_CFG");
++        if (e && strcmp(e, "2x4") == 0) return 0;
++        if (e && strcmp(e, "4x4") == 0) return 1;
++        if (e && strcmp(e, "4x8") == 0) return 2;
++        return -1;
++    }();
++    if (cfg >= 0) {
++        return cfg;
++    }
++    return nweights >= 32*1024*1024 ? 2 : 0;
++}
++
++// Wird beim Freigeben eines CUDA-Puffers aufgerufen: Schattenkopien von Daten in [base, base+size) verwerfen,
++// damit eine spaeter an derselben Adresse liegende andere Matrix nicht die alte Kopie bekommt.
++void ggml_cuda_kepler_repack_forget(int device, const void * base, size_t size) {
++    std::lock_guard<std::mutex> lock(kepler_rp_mutex);
++    for (auto it = kepler_rp_map.begin(); it != kepler_rp_map.end(); ) {
++        const char * p = (const char *) it->first.second;
++        if (it->first.first == device && p >= (const char *) base && p < (const char *) base + size) {
++            ggml_cuda_set_device(device);
++            (void) cudaFree(it->second.qs);                              // Fehler beim Programmende bewusst ignorieren
++            (void) cudaFree(it->second.d);
++            (void) cudaGetLastError();
++            it = kepler_rp_map.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++// Ein Thread je Q4_0-Block: 16 Wertebytes nach qs (16-Byte-ausgerichtet), Faktor nach d.
++static __global__ void kepler_rp_repack_q4_0(const block_q4_0 * __restrict__ x, uint4 * __restrict__ qs,
++                                             unsigned short * __restrict__ d, const int64_t n) {
++    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const block_q4_0 * b = x + i;
++    uint4 v;
++    v.x = (unsigned) get_int_b2(b->qs, 0); v.y = (unsigned) get_int_b2(b->qs, 1);
++    v.z = (unsigned) get_int_b2(b->qs, 2); v.w = (unsigned) get_int_b2(b->qs, 3);
++    qs[i] = v;
++    d[i]  = __half_as_ushort(b->d);
++}
++
++static __device__ __forceinline__ float kepler_rp_dot(const uint4 v, const int4 a, const int4 b) {
++    int s = 0;                                                      // Gewichte unten 4 Bit: Werte 0..15, oben: 16..31
++    s = ggml_cuda_dp4a( (int) v.x       & 0x0F0F0F0F, a.x, s); s = ggml_cuda_dp4a(((int) v.x >> 4) & 0x0F0F0F0F, b.x, s);
++    s = ggml_cuda_dp4a( (int) v.y       & 0x0F0F0F0F, a.y, s); s = ggml_cuda_dp4a(((int) v.y >> 4) & 0x0F0F0F0F, b.y, s);
++    s = ggml_cuda_dp4a( (int) v.z       & 0x0F0F0F0F, a.z, s); s = ggml_cuda_dp4a(((int) v.z >> 4) & 0x0F0F0F0F, b.z, s);
++    s = ggml_cuda_dp4a( (int) v.w       & 0x0F0F0F0F, a.w, s); s = ggml_cuda_dp4a(((int) v.w >> 4) & 0x0F0F0F0F, b.w, s);
++    return (float) s;
++}
++
++// Ein Thread je Gewichtsblock, nwarps Warps, rpb Zeilen je CUDA-Block. Mit Fusion: zweite (Gate-)Matrix, Bias, GLU.
++template <int nwarps, int rpb, bool has_fusion>
++__launch_bounds__(nwarps*32, 1)
++static __global__ void kepler_rp_mmvq(
++        const uint4 * __restrict__ xq, const unsigned short * __restrict__ xd,
++        const uint4 * __restrict__ gq, const unsigned short * __restrict__ gd,
++        const block_q8_1 * __restrict__ y,
++        const float * __restrict__ x_bias, const float * __restrict__ gate_bias,
++        const ggml_glu_op glu_op, const float glu_limit,
++        float * __restrict__ dst, const int nrows, const int nb) {
++    const int tid  = threadIdx.y*32 + threadIdx.x;
++    const int row0 = blockIdx.x*rpb;
++    const bool use_gate = has_fusion && gq != nullptr;
++
++    float acc[rpb], accg[rpb];
++#pragma unroll
++    for (int r = 0; r < rpb; ++r) { acc[r] = 0.0f; accg[r] = 0.0f; }
++
++    for (int kb = tid; kb < nb; kb += nwarps*32) {
++        // Eingang direkt aus dem q8_1-Block (36 Byte, Werte ab Versatz 4 -> 4-Byte-ausgerichtet): 8 + 1 Ladebefehle,
++        // die fuer alle rpb Zeilen gelten. v1 hatte dafuer einen eigenen Umordnungs-Kernel je Matrix.
++        const int * yi = (const int *) y[kb].qs;
++        const int4 a = make_int4(__ldg(yi + 0), __ldg(yi + 1), __ldg(yi + 2), __ldg(yi + 3));
++        const int4 b = make_int4(__ldg(yi + 4), __ldg(yi + 5), __ldg(yi + 6), __ldg(yi + 7));
++        unsigned dsu = __ldg((const unsigned *) &y[kb].ds);
++        const float2 ds = __half22float2(*reinterpret_cast<const half2 *>(&dsu));
++#pragma unroll
++        for (int r = 0; r < rpb; ++r) {
++            if (rpb > 1 && row0 + r >= nrows) {
++                break;
++            }
++            const int64_t i = (int64_t)(row0 + r)*nb + kb;
++            const float dx = __half2float(__ushort_as_half(__ldg(xd + i)));
++            acc[r] += dx * (kepler_rp_dot(__ldg(xq + i), a, b)*ds.x - 8.0f*ds.y);      // 16 Wertebytes, ein Ladebefehl
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    const float dg = __half2float(__ushort_as_half(__ldg(gd + i)));
++                    accg[r] += dg * (kepler_rp_dot(__ldg(gq + i), a, b)*ds.x - 8.0f*ds.y);
++                }
++            }
++        }
++    }
++
++    __shared__ float sh [nwarps > 1 ? nwarps - 1 : 1][rpb];
++    __shared__ float shg[nwarps > 1 ? nwarps - 1 : 1][rpb];
++#pragma unroll
++    for (int r = 0; r < rpb; ++r) {
++        acc[r] = warp_reduce_sum<32>(acc[r]);
++        if constexpr (has_fusion) {
++            accg[r] = warp_reduce_sum<32>(accg[r]);
++        }
++        if (threadIdx.y > 0 && threadIdx.x == 0) {
++            sh[threadIdx.y - 1][r] = acc[r];
++            if constexpr (has_fusion) {
++                shg[threadIdx.y - 1][r] = accg[r];
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.y != 0 || threadIdx.x != 0) {
++        return;
++    }
++#pragma unroll
++    for (int r = 0; r < rpb; ++r) {
++        if (row0 + r >= nrows) {
++            break;
++        }
++        float result = acc[r];
++#pragma unroll
++        for (int w = 0; w < nwarps - 1; ++w) {
++            result += sh[w][r];
++        }
++        if constexpr (has_fusion) {
++            if (x_bias) {
++                result += x_bias[row0 + r];
++            }
++            if (use_gate) {
++                float gate_value = accg[r];
++#pragma unroll
++                for (int w = 0; w < nwarps - 1; ++w) {
++                    gate_value += shg[w][r];
++                }
++                if (gate_bias) {
++                    gate_value += gate_bias[row0 + r];
++                }
++                switch (glu_op) {
++                    case GGML_GLU_OP_SWIGLU:       result *= ggml_cuda_op_silu_single(gate_value);                    break;
++                    case GGML_GLU_OP_GEGLU:        result *= ggml_cuda_op_gelu_single(gate_value);                    break;
++                    case GGML_GLU_OP_SWIGLU_OAI:   result  = ggml_cuda_op_swiglu_oai_single(gate_value, result);       break;
++                    case GGML_GLU_OP_SWIGLU_CLAMP: result  = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit); break;
++                    default:                       result *= gate_value;                                               break;
++                }
++            }
++        }
++        dst[row0 + r] = result;
++    }
++}
++
++// Schattenkopie einer Q4_0-Matrix besorgen. Betrieb 1: aus dem Zwischenspeicher, beim ersten Mal anlegen
++// (nicht waehrend einer Graph-Aufzeichnung). Betrieb 2: jedes Mal neu in den Pool. Liefert false, wenn nicht moeglich.
++static bool kepler_rp_get(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const int64_t nrows, const int64_t nb,
++                          const uint4 *& qs, const unsigned short *& d,
++                          ggml_cuda_pool_alloc<char> & tmp_q, ggml_cuda_pool_alloc<char> & tmp_d, const bool capturing) {
++    cudaStream_t stream = ctx.stream();
++    const int64_t n = nrows*nb;
++    if (kepler_rp_mode() == 2 && ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        if (capturing) {
++            return false;
++        }
++        tmp_q.alloc(ctx.pool(), n*16);
++        tmp_d.alloc(ctx.pool(), n*2);
++        kepler_rp_repack_q4_0<<<(n + 255)/256, 256, 0, stream>>>((const block_q4_0 *) t->data, (uint4 *) tmp_q.get(), (unsigned short *) tmp_d.get(), n);
++        CUDA_CHECK(cudaGetLastError());
++        qs = (const uint4 *) tmp_q.get(); d = (const unsigned short *) tmp_d.get();
++        return true;
++    }
++    if (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        return false;
++    }
++    const std::pair<int, const void *> key(ctx.device, t->data);
++    std::lock_guard<std::mutex> lock(kepler_rp_mutex);
++    auto it = kepler_rp_map.find(key);
++    if (it != kepler_rp_map.end() && it->second.nrows == nrows && it->second.nb == nb) {
++        qs = (const uint4 *) it->second.qs; d = (const unsigned short *) it->second.d;
++        return true;
++    }
++    if (capturing) {
++        return false;
++    }
++    if (it != kepler_rp_map.end()) {                                  // gleiche Adresse, andere Form: alte Kopie weg
++        CUDA_CHECK(cudaFree(it->second.qs)); CUDA_CHECK(cudaFree(it->second.d));
++        kepler_rp_map.erase(it);
++    }
++    kepler_rp_entry e; e.nrows = nrows; e.nb = nb;
++    if (cudaMalloc(&e.qs, n*16) != cudaSuccess) { (void) cudaGetLastError(); return false; }  // kein Platz: normaler Weg
++    if (cudaMalloc(&e.d,  n*2)  != cudaSuccess) { (void) cudaGetLastError(); CUDA_CHECK(cudaFree(e.qs)); return false; }
++    kepler_rp_repack_q4_0<<<(n + 255)/256, 256, 0, stream>>>((const block_q4_0 *) t->data, (uint4 *) e.qs, (unsigned short *) e.d, n);
++    CUDA_CHECK(cudaGetLastError());
++    kepler_rp_map[key] = e;
++    qs = (const uint4 *) e.qs; d = (const unsigned short *) e.d;
++    return true;
++}
++
++template <int nwarps, int rpb>
++static void kepler_rp_launch(const bool fused, const uint4 * xq, const unsigned short * xd, const uint4 * gq, const unsigned short * gd,
++                             const block_q8_1 * y, const float * xb, const float * gb, ggml_glu_op op, float lim,
++                             float * dst, int nrows, int nb, cudaStream_t stream) {
++    const dim3 grid((nrows + rpb - 1)/rpb), block(32, nwarps);
++    if (fused) {
++        kepler_rp_mmvq<nwarps, rpb, true ><<<grid, block, 0, stream>>>(xq, xd, gq, gd, y, xb, gb, op, lim, dst, nrows, nb);
++    } else {
++        kepler_rp_mmvq<nwarps, rpb, false><<<grid, block, 0, stream>>>(xq, xd, gq, gd, y, xb, gb, op, lim, dst, nrows, nb);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++// Versucht den umsortierten Weg. Liefert false, wenn die Bedingungen nicht passen; dann rechnet der normale Weg.
++static bool kepler_rp_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++                          const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
++    if (kepler_rp_mode() == 0 || src0->type != GGML_TYPE_Q4_0 || ids != nullptr) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (get_device_table_id(cc) != MMVQ_PARAMETERS_KEPLER) {
++        return false;
++    }
++    if (dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
++        src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src0) || src0->view_src != nullptr) {
++        return false;
++    }
++    if (fusion && (fusion->shared_up || fusion->x_scale || fusion->gate_scale)) {
++        return false;
++    }
++    if (fusion && fusion->gate && (fusion->gate->type != GGML_TYPE_Q4_0 || !ggml_are_same_shape(fusion->gate, src0) ||
++                                   !ggml_is_contiguous(fusion->gate) || fusion->gate->view_src != nullptr)) {
++        return false;
++    }
++    const int64_t nrows = src0->ne[1], nb = src0->ne[0]/QK4_0;
++    if (nrows > INT_MAX || nb > INT_MAX) {
++        return false;
++    }
++
++    cudaStream_t stream = ctx.stream();
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
++    const bool capturing = cap != cudaStreamCaptureStatusNone;
++
++    const uint4 * xq = nullptr; const unsigned short * xd = nullptr;
++    const uint4 * gq = nullptr; const unsigned short * gd = nullptr;
++    ggml_cuda_pool_alloc<char> tq, td, tgq, tgd;                    // nur im Testbetrieb belegt
++    if (!kepler_rp_get(ctx, src0, nrows, nb, xq, xd, tq, td, capturing)) {
++        return false;
++    }
++    if (fusion && fusion->gate && !kepler_rp_get(ctx, fusion->gate, nrows, nb, gq, gd, tgq, tgd, capturing)) {
++        return false;
++    }
++
++    // Eingang: wie ueblich nach q8_1 quantisieren
++    const int64_t ne10 = src1->ne[0];
++    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    ggml_cuda_pool_alloc<char> y_q8_1(ctx.pool(), ne10_padded*sizeof(block_q8_1)/QK8_1);
++    quantize_row_q8_1_cuda(src1->data, src1->type, y_q8_1.get(), ne10, src1->nb[1]/ggml_type_size(src1->type),
++                           src1->nb[2]/ggml_type_size(src1->type), src1->nb[3]/ggml_type_size(src1->type), ne10_padded, 1, 1, 1, stream);
++    const block_q8_1 * y = (const block_q8_1 *) y_q8_1.get();
++
++    const bool fused = fusion != nullptr;
++    const float * xb = fused && fusion->x_bias    ? (const float *) fusion->x_bias->data    : nullptr;
++    const float * gb = fused && fusion->gate_bias ? (const float *) fusion->gate_bias->data : nullptr;
++    const ggml_glu_op op = fused ? fusion->glu_op : GGML_GLU_OP_SWIGLU;
++    const float lim      = fused ? fusion->glu_limit : 0.0f;
++    float * d = (float *) dst->data;
++    switch (kepler_rp_cfg(nrows*nb*QK4_0)) {
++        case 1:  kepler_rp_launch<4, 4>(fused, xq, xd, gq, gd, y, xb, gb, op, lim, d, (int) nrows, (int) nb, stream); break;
++        case 2:  kepler_rp_launch<4, 8>(fused, xq, xd, gq, gd, y, xb, gb, op, lim, d, (int) nrows, (int) nb, stream); break;
++        default: kepler_rp_launch<2, 4>(fused, xq, xd, gq, gd, y, xb, gb, op, lim, d, (int) nrows, (int) nb, stream); break;
++    }
++    return true;
++}
++// ===================================================== Ende Kepler-Umsortierung ======================================
++
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -1580,6 +1898,11 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+ 
++    // Kepler: umsortierte Schattenkopie der Q4_0-Gewichte (siehe oben), sonst normaler Weg
++    if (kepler_rp_try(ctx, src0, src1, ids, dst, fusion)) {
++        return;
++    }
++
+     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
+     float         *  dst_d =       (float         *)  dst->data;
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 5605bf7..5fe504f 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -16,3 +16,6 @@ void ggml_cuda_op_mul_mat_vec_q(
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
+     const int64_t src1_padded_row_size, cudaStream_t stream);
++
++// Kepler: Schattenkopien umsortierter Q4_0-Gewichte im Bereich [base, base+size) verwerfen (beim Freigeben eines Puffers).
++void ggml_cuda_kepler_repack_forget(int device, const void * base, size_t size);
