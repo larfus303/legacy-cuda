@@ -1,0 +1,6 @@
+# pfade.sh.beispiel - Vorlage fuer die lokale Pfad-Datei der Mess- und Testskripte (Stand 2026-12-23)
+# Kopieren nach $HOME/.config/legacy-cuda/pfade.sh (oder Ort ueber LEGACY_CUDA_PFADE angeben) und anpassen.
+# Diese Datei gehoert NICHT ins Repo: sie beschreibt die Ordner auf dem eigenen Rechner.
+K80_SRC=$HOME/llama.cpp-k80                                 # llama.cpp-Klon mit Kepler-Patch, gebaut in build-k80/
+MODELL_KLEIN=$HOME/modelle/Qwen3-1.7B-Q4_0.gguf             # kleines Testmodell Q4_0
+MODELL_GROSS=$HOME/modelle/Qwen2.5-7B-Instruct-Q4_0.gguf    # grosses Testmodell Q4_0

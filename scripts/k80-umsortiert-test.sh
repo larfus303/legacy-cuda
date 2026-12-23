@@ -1,12 +1,13 @@
 #!/bin/bash
-# k80-umsortiert-test.sh, Version 1.1 (Stand 2026-12-22)
+# k80-umsortiert-test.sh, Version 1.2 (Stand 2026-12-23)
 # Baut und prueft den Hausmeister-Patch kepler-umsortiert-7a7142b.patch (umsortierte Q4_0-Schattenkopie fuer Kepler)
-# in einer EIGENEN Kopie, der Standard-Build ${K80_SRC:?} bleibt unberuehrt.
-# 1.1: Zielordner als 2. Argument (Standard ~/llama-um), Messung mit auto/2x4/4x8, zum Vergleich auch ein
-#      vorhandener frueherer Bau (3. Argument, z. B. ~/llama-um mit Patch v1).
+# in einer EIGENEN Kopie, der Standard-Build ($K80_SRC) bleibt unberuehrt.
+# 1.2: keine festen Pfade mehr, siehe Abschnitt Pfade.
+# 1.1: Zielordner als 2. Argument (Standard ${K80_SRC}-um), Messung mit auto/2x4/4x8, zum Vergleich auch ein
+#      vorhandener frueherer Bau (3. Argument, z. B. ein Bau mit Patch v1).
 #
 # Ablauf:
-#   1. Kopie ${K80_SRC:?} -> ~/llama-um (ohne build-Ordner), Patch einsetzen, bauen (wie build-k80-llamacpp.sh 1.1)
+#   1. Kopie $K80_SRC -> Zielordner (ohne build-Ordner), Patch einsetzen, bauen (wie build-k80-llamacpp.sh 1.1)
 #   2. Abnahme gegen die CPU: test-backend-ops MUL_MAT und MUL_MAT_ID
 #        a) GGML_CUDA_KEPLER_REPACK=2  (Testbetrieb: neuer Rechenweg wird auch in den Tests benutzt)
 #        b) GGML_CUDA_KEPLER_REPACK=0  (Gegenprobe: alter Weg)
@@ -16,15 +17,26 @@
 # Voraussetzungen: K80-B (Karte 2) frei, 671B aus. Dauer: Bau ~15 min, Tests ~10 min, Messung ~10 min.
 # Loescht nichts. Gibt keine Dateinamen aus ausser den eigenen Ordnern.
 set -uo pipefail
-VERSION="1.1 (2026-12-22)"
+VERSION="1.2 (2026-12-23)"
+# Pfade: werden aus einer lokalen Datei gelesen, die NICHT im Repo liegt (Standard $HOME/.config/legacy-cuda/pfade.sh,
+# anderer Ort ueber LEGACY_CUDA_PFADE). Vorlage: scripts/pfade.sh.beispiel. Benoetigt:
+#   K80_SRC        llama.cpp-Klon mit Kepler-Patch (gebaut in $K80_SRC/build-k80)
+#   MODELL_KLEIN   kleines Testmodell Q4_0 (z. B. Qwen3-1.7B)
+#   MODELL_GROSS   grosses Testmodell Q4_0 (z. B. Qwen2.5-7B)
+PFADE=${LEGACY_CUDA_PFADE:-$HOME/.config/legacy-cuda/pfade.sh}
+[ -r "$PFADE" ] && . "$PFADE"
+: "${K80_SRC:?K80_SRC nicht gesetzt - siehe scripts/pfade.sh.beispiel}"
+: "${MODELL_KLEIN:?MODELL_KLEIN nicht gesetzt - siehe scripts/pfade.sh.beispiel}"
+: "${MODELL_GROSS:?MODELL_GROSS nicht gesetzt - siehe scripts/pfade.sh.beispiel}"
+
 PATCH=$(realpath "${1:?Aufruf: bash k80-umsortiert-test.sh PATCHDATEI}")
-QUELLE=${K80_SRC:?}
-ZIEL=${2:-$HOME/llama-um}
+QUELLE=$K80_SRC
+ZIEL=${2:-${K80_SRC}-um}
 VERGLEICH=${3:-}
 KARTE=2
 CUDA_PFAD=/usr/local/cuda-11.4; NVCC=$CUDA_PFAD/bin/nvcc; HOST=$(command -v g++-10)
-M17=${MODELL_KLEIN:?}
-M7=${MODELL_GROSS:?}
+M17=$MODELL_KLEIN
+M7=$MODELL_GROSS
 echo "k80-umsortiert-test.sh $VERSION | $(date '+%F %T') | Patch sha256 $(sha256sum "$PATCH" | cut -c1-16)"
 
 # --- 1. Kopie und Bau --------------------------------------------------------------------------------------------

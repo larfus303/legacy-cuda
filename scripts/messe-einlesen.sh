@@ -1,5 +1,6 @@
 #!/bin/bash
-# messe-einlesen.sh, Version 1.0 (Stand 2026-12-22)
+# messe-einlesen.sh, Version 1.1 (Stand 2026-12-23)
+# 1.1: keine festen Pfade mehr, siehe Abschnitt Pfade
 # Zerlegt das EINLESEN (Prefill) auf der K80 fuer den Hausmeister: Wohin geht die Zeit, wenn ein neuer
 # Stoerschrieb (mehrere tausend Token) eingelesen wird? Beide Modelle liegen ganz auf der Karte (-ngl 99).
 #
@@ -11,12 +12,23 @@
 # Aufruf auf bodo:  bash messe-einlesen.sh 2>&1 | tee /tmp/einlesen.txt
 # Voraussetzungen: K80-B (Karte 2) frei, 671B-Modell aus. Dauer etwa 15 Minuten. Gibt keine Dateinamen aus.
 set -uo pipefail
-VERSION="1.0 (2026-12-22)"
+VERSION="1.1 (2026-12-23)"
+# Pfade: werden aus einer lokalen Datei gelesen, die NICHT im Repo liegt (Standard $HOME/.config/legacy-cuda/pfade.sh,
+# anderer Ort ueber LEGACY_CUDA_PFADE). Vorlage: scripts/pfade.sh.beispiel. Benoetigt:
+#   K80_SRC        llama.cpp-Klon mit Kepler-Patch (gebaut in $K80_SRC/build-k80)
+#   MODELL_KLEIN   kleines Testmodell Q4_0 (z. B. Qwen3-1.7B)
+#   MODELL_GROSS   grosses Testmodell Q4_0 (z. B. Qwen2.5-7B)
+PFADE=${LEGACY_CUDA_PFADE:-$HOME/.config/legacy-cuda/pfade.sh}
+[ -r "$PFADE" ] && . "$PFADE"
+: "${K80_SRC:?K80_SRC nicht gesetzt - siehe scripts/pfade.sh.beispiel}"
+: "${MODELL_KLEIN:?MODELL_KLEIN nicht gesetzt - siehe scripts/pfade.sh.beispiel}"
+: "${MODELL_GROSS:?MODELL_GROSS nicht gesetzt - siehe scripts/pfade.sh.beispiel}"
+
 KARTE=2
-BENCH=${K80_SRC:?}/build-k80/bin/llama-bench
+BENCH=$K80_SRC/build-k80/bin/llama-bench
 NVPROF=/usr/local/cuda-11.4/bin/nvprof
-M17=${MODELL_KLEIN:?}                                   # Qwen3-1.7B Q4_0
-M7=${MODELL_GROSS:?}             # Qwen2.5-7B Q4_0
+M17=$MODELL_KLEIN
+M7=$MODELL_GROSS
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$KARTE
 export GGML_CUDA_DISABLE_GRAPHS=1                                 # fuer saubere Profiler-Zuordnung, beim Einlesen ohne Einfluss
 
